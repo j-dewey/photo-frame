@@ -10,10 +10,13 @@ This causes it to build it for Linux rather than Mac
 A photo frame program for a Raspberry Pi. It shows the JPEGs on a USB stick
 one at a time, with the date each was taken in the bottom-left corner.
 
-- One small binary, three small dependencies, no desktop, no GPU, no network.
+- One small binary, four small dependencies, no desktop, no GPU, no network.
 - It draws straight to the Linux framebuffer and then sleeps. Between slides it uses no CPU at all; it wakes once every 30 seconds or when a button is pressed.
 - **Mode button** cycles All Photos -> Spring -> Summer -> Autumn -> Winter ->
-  Favorites. The mode name shows in the top-left corner when it changes.
+  Favorites. When it changes, the mode's icon (from `icons/`) and name pop up
+  in the middle of the screen for a moment. The icons are built into the program, so
+  rebuild after changing them; `ICON_TIME` in `src/presenter.rs` sets how
+  long they stay up.
 - **Favorite button** adds the photo on screen to `favorites.txt` on the
   stick, or takes it off. Favorites have a `*` after the date.
 - **Groups**: each folder inside `photos/` is a group, and its name shows
@@ -31,6 +34,7 @@ on a real Pi, so expect to spend a little time on first boot.
 | `src/indexer.rs`   | Runs once at start: adds each photo to the `FSMap` as it reads it |
 | `src/presenter.rs` | Runs forever: decodes, scales, captions and shows each photo   |
 | `src/fb.rs`        | Writes pixels to `/dev/fb0`                                    |
+| `src/icon.rs`      | The mode icons and the squircle behind them                    |
 
 Things to know:
 

@@ -13,6 +13,7 @@
 mod common;
 mod config;
 mod fb;
+mod icon;
 mod indexer;
 mod presenter;
 

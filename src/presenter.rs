@@ -2,6 +2,7 @@
 
 use crate::common::{Button, Buttons, FSMap, Mode, Photo, MONTHS};
 use crate::fb::Fb;
+use crate::icon::{self, Icons};
 use crate::indexer::read_exif;
 use crate::Res;
 use jpeg_decoder::{Decoder, PixelFormat};
@@ -14,6 +15,8 @@ use std::time::{Duration, Instant};
 const SLIDE: Duration = Duration::from_secs(30);
 /// Ignore button presses closer together than this (switch bounce).
 const DEBOUNCE: Duration = Duration::from_millis(250);
+/// How long the mode icon stays up after the new mode's first photo appears.
+const ICON_TIME: Duration = Duration::from_millis(1500);
 
 struct Presenter {
     fb: Fb,
@@ -26,6 +29,11 @@ struct Presenter {
     mode: Mode,
     /// The current photo, scaled to the screen, without any text on it.
     canvas: Vec<u8>,
+    /// Shown in the top-left corner until the next slide, e.g. "No photos".
+    message: Option<String>,
+    icons: Icons,
+    /// Whether the current mode's icon is drawn over the photo.
+    show_icon: bool,
 }
 
 pub fn run(fb: Fb, map: Arc<FSMap>, buttons: Arc<Buttons>) -> Res<()> {
@@ -37,19 +45,40 @@ pub fn run(fb: Fb, map: Arc<FSMap>, buttons: Arc<Buttons>) -> Res<()> {
         current: None,
         mode: Mode::All,
         canvas,
+        message: Some("Loading photos...".into()),
+        icons: Icons::load()?,
+        show_icon: false,
     };
-    p.draw(Some("Loading photos..."))?;
+    p.draw()?;
 
     // Start as soon as the indexer has found one photo (or found none).
     p.map.wait_for_photos();
     buttons.clear(); // presses during loading are ignored
-    p.advance(false)?;
+    p.advance()?;
 
     let mut last_press = Instant::now();
+    let mut next_slide = Instant::now() + SLIDE;
+    // When to take the mode icon down, while it is up.
+    let mut icon_until: Option<Instant> = None;
     loop {
-        // Sleeps here until the slide is over or a button is pressed.
-        match buttons.wait(SLIDE) {
-            None => p.advance(false)?,
+        // Sleeps here until the slide is over, the icon is due to go, or a
+        // button is pressed.
+        let wake = icon_until.map_or(next_slide, |t| t.min(next_slide));
+        match buttons.wait(wake.saturating_duration_since(Instant::now())) {
+            None => {
+                let now = Instant::now();
+                if icon_until.is_some_and(|t| now >= t) {
+                    icon_until = None;
+                    p.show_icon = false;
+                    if now < next_slide {
+                        p.draw()?;
+                    }
+                }
+                if now >= next_slide {
+                    p.advance()?;
+                    next_slide = Instant::now() + SLIDE;
+                }
+            }
             Some(_) if last_press.elapsed() < DEBOUNCE => {}
             Some(Button::Favorite) => {
                 last_press = Instant::now();
@@ -58,7 +87,14 @@ pub fn run(fb: Fb, map: Arc<FSMap>, buttons: Arc<Buttons>) -> Res<()> {
             Some(Button::Mode) => {
                 last_press = Instant::now();
                 p.mode = p.mode.next();
-                p.advance(true)?;
+                // Pop the new icon up over the photo on screen straight
+                // away (replacing any icon already up), then load the new
+                // mode's first photo under it.
+                p.show_icon = true;
+                p.draw()?;
+                p.advance()?;
+                next_slide = Instant::now() + SLIDE;
+                icon_until = Some(Instant::now() + ICON_TIME);
             }
         }
     }
@@ -67,7 +103,7 @@ pub fn run(fb: Fb, map: Arc<FSMap>, buttons: Arc<Buttons>) -> Res<()> {
 impl Presenter {
     /// Move to the next photo that belongs to the current mode, skipping
     /// (and logging) any that can't be read.
-    fn advance(&mut self, announce_mode: bool) -> Res<()> {
+    fn advance(&mut self) -> Res<()> {
         let mut next = self.map.get_next_index(self.pos, self.mode);
         for _ in 0..self.map.count(self.mode) {
             let Some(i) = next else { break };
@@ -77,7 +113,8 @@ impl Presenter {
                 Ok(canvas) => {
                     self.canvas = canvas;
                     self.current = Some(photo);
-                    return self.draw(announce_mode.then_some(self.mode.name()));
+                    self.message = None;
+                    return self.draw();
                 }
                 Err(e) => eprintln!("[Presenter] Skipping {:?}: {e}", photo.path),
             }
@@ -88,14 +125,14 @@ impl Presenter {
         // or a mode change tries again.
         self.canvas.fill(0);
         self.current = None;
-        let message = if !self.map.is_indexed() {
+        self.message = Some(if !self.map.is_indexed() {
             format!("{}: loading photos...", self.mode.name())
         } else if self.map.is_empty() {
             "No photos found - check the USB stick".to_string()
         } else {
             format!("{}: no photos", self.mode.name())
-        };
-        self.draw(Some(&message))
+        });
+        self.draw()
     }
 
     /// Everything needed to show photo `i`.
@@ -121,7 +158,7 @@ impl Presenter {
             photo.favorite = favorite;
             photo.path = path;
         }
-        self.draw(None)
+        self.draw()
     }
 
     /// Re-render the current photo (or a blank screen) at the screen's size.
@@ -136,9 +173,9 @@ impl Presenter {
         };
     }
 
-    /// Photo + caption (bottom left: group name over the date) + optional
-    /// message (top left).
-    fn draw(&mut self, message: Option<&str>) -> Res<()> {
+    /// Photo + caption (bottom left: group name over the date) + message
+    /// (top left) + mode icon (centre), whichever are set.
+    fn draw(&mut self) -> Res<()> {
         if self.fb.reconnect() {
             // A screen appeared at a different size: redo the photo for it.
             self.resize_canvas();
@@ -166,8 +203,11 @@ impl Presenter {
                 }
             }
         }
-        if let Some(message) = message {
+        if let Some(message) = &self.message {
             text(&mut frame, w, h, message, margin, margin, scale);
+        }
+        if self.show_icon {
+            icon::draw(&mut frame, w, h, self.icons.get(self.mode), self.mode.name());
         }
         self.fb.show(&frame)
     }
@@ -315,7 +355,7 @@ fn blur(img: &mut [u8], w: usize, h: usize, r: usize) {
 
 /// Join a letter and a separate accent mark after it (macOS writes "é" in
 /// file names as "e" + "´") into the single letter the font has.
-fn compose(s: &str) -> impl Iterator<Item = char> + '_ {
+pub(crate) fn compose(s: &str) -> impl Iterator<Item = char> + '_ {
     // For each mark: pairs of (plain letter, accented letter).
     const TABLE: [(char, &str); 7] = [
         ('\u{300}', "AÀEÈIÌOÒUÙaàeèiìoòuù"),
@@ -349,7 +389,7 @@ fn compose(s: &str) -> impl Iterator<Item = char> + '_ {
 /// The 8x8 bitmap for `ch`. Covers English and Western European letters
 /// (é, ñ, ü...). Accent marks the font can't join on are dropped; anything
 /// else shows as '?'.
-fn glyph(ch: char) -> Option<[u8; 8]> {
+pub(crate) fn glyph(ch: char) -> Option<[u8; 8]> {
     use font8x8::legacy::{BASIC_LEGACY, LATIN_LEGACY};
     match ch as u32 {
         0x0300..=0x036F => None,

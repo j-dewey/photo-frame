@@ -10,6 +10,8 @@ jpeg-decoder = { version = "0.3", default-features = false }
 kamadak-exif = "0.6"
 # An 8x8 bitmap font for the date caption.
 font8x8 = "0.3"
+# Decodes the mode icons (icons/*.png), which are built into the binary.
+png = "0.17"
 
 [profile.release]
 opt-level = 3
