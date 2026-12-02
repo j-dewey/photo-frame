@@ -17,6 +17,11 @@ one at a time, with the date each was taken in the bottom-left corner.
   in the middle of the screen for a moment. The icons are built into the program, so
   rebuild after changing them; `ICON_TIME` in `src/presenter.rs` sets how
   long they stay up.
+- **Strategy button** cycles the order photos play in: Random -> By Date
+  (oldest first; undated photos last) -> Jump (date order, but each slide
+  moves on a random 1 to `JUMP_MAX` photos, skipping around nearby ones). Its icon pops up the same way. The
+  photo on screen stays; the new order starts with the next slide. Every
+  boot starts in Random.
 - **Favorite button** adds the photo on screen to `favorites.txt` on the
   stick, or takes it off. Favorites have a `*` after the date.
 - **Groups**: each folder inside `photos/` is a group, and its name shows
@@ -40,7 +45,7 @@ Things to know:
 
 - **JPEG only.** `.jpg` / `.jpeg`. iPhone HEIC photos must be exported as JPEG
   first. Other files are ignored.
-- Photos play in a random order that changes every boot.
+- In Random, photos play in an order that changes every boot.
 - Photos close to the screen's shape are zoomed to fill it (losing at most
   15% off two edges). Others, such as tall phone photos, are shown whole over
   a blurred, darkened copy of themselves instead of black bars. Tune with
@@ -87,7 +92,7 @@ python3 tools/fb2png.py /tmp/fb.raw screen.png 800x480
 ```
 
 The buttons read `/dev/input`, so they only work on Linux (a USB keyboard's
-F and M keys). On a Mac you can check the slideshow, captions and messages,
+F, M and S keys). On a Mac you can check the slideshow, captions and messages,
 but not the buttons.
 
 ### Watching the Pi's screen from your computer
@@ -120,7 +125,7 @@ every slide, which would wear out the SD card.
 
 `--interval` changes how often it refreshes. Each refresh copies a whole
 screen (about 8 MB at 1920x1080), so keep it at a few seconds over Wi-Fi.
-It only shows the screen; press the buttons (or F and M on a keyboard
+It only shows the screen; press the buttons (or F, M and S on a keyboard
 plugged into the Pi) to drive it.
 
 ## The USB stick
@@ -166,7 +171,7 @@ photos are moved into `photos/` and listed in `favorites.txt`.
 - HDMI screen (plus a mini-HDMI adapter for the Zero)
 - microSD card, official power supply
 - USB stick (plus a micro-USB OTG adapter for the Zero)
-- Two push buttons
+- Three push buttons
 
 ## Wiring the buttons
 
@@ -176,6 +181,7 @@ Each button connects a GPIO pin to ground. No resistors needed.
 | -------- | ------ | ---------- | ---------------- |
 | Favorite | GPIO17 | pin 11     | GND (pin 9)      |
 | Mode     | GPIO27 | pin 13     | GND (pin 14)     |
+| Strategy | GPIO22 | pin 15     | GND (pin 20)     |
 
 ## Setting up the Pi
 
@@ -192,10 +198,11 @@ Add to the end of `/boot/firmware/config.txt`:
 ```
 dtoverlay=gpio-key,gpio=17,keycode=33,label="favorite"
 dtoverlay=gpio-key,gpio=27,keycode=50,label="mode"
+dtoverlay=gpio-key,gpio=22,keycode=31,label="strategy"
 ```
 
-Keycode 33 is **F** and 50 is **M**, so you can also plug in a USB keyboard
-and press F and M to test without any wiring.
+Keycode 33 is **F**, 50 is **M** and 31 is **S**, so you can also plug in a
+USB keyboard and press F, M and S to test without any wiring.
 
 ### 3. Keep the console off the screen
 

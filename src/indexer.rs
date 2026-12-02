@@ -4,10 +4,10 @@
 use exif::{In, Tag, Value};
 use jpeg_decoder::{Decoder, PixelFormat};
 use std::fs::{self, File};
-use std::io::{BufReader, Read};
+use std::io::BufReader;
 use std::path::Path;
 
-use crate::common::{FSMap, Photo};
+use crate::common::{FSMap, Photo, Rng};
 
 /// Folder on the stick holding the photos. Each folder inside it is a group.
 pub const IMAGES: &str = "photos";
@@ -158,16 +158,8 @@ pub fn read_exif(path: &Path) -> (Option<(u16, u8, u8)>, u32) {
 }
 
 fn shuffle<T>(items: &mut [T]) {
-    let mut seed = [1u8; 8];
-    if let Ok(mut f) = File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut seed);
-    }
-    let mut state = u64::from_le_bytes(seed) | 1;
+    let mut rng = Rng::new();
     for i in (1..items.len()).rev() {
-        // xorshift64
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        items.swap(i, (state % (i as u64 + 1)) as usize);
+        items.swap(i, rng.below(i + 1));
     }
 }

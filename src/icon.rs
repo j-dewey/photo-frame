@@ -1,12 +1,12 @@
-//! The mode icons: shown for a moment in the middle of the screen, on a
-//! semi-transparent squircle with the mode's name under it, when the mode
-//! button is pressed.
+//! The mode and strategy icons: shown for a moment in the middle of the
+//! screen, on a semi-transparent squircle with the name under it, when the
+//! mode or strategy button is pressed.
 //!
 //! The PNGs in icons/ are built into the binary, so nothing needs to be on
 //! the stick or the SD card. Any size or colour type works; they are drawn
 //! with crisp (nearest-neighbour) scaling, which suits pixel art.
 
-use crate::common::Mode;
+use crate::common::{Mode, Strategy};
 use crate::presenter::{compose, glyph};
 use crate::Res;
 
@@ -17,8 +17,8 @@ const SIZE: f32 = 0.28;
 const ICON_SHARE: f32 = 0.62;
 /// Space above the icon and below the name, as a share of the squircle.
 const PAD_SHARE: f32 = 0.12;
-/// The longest mode name fills at most this share of the squircle's width.
-/// All names are drawn the same size.
+/// The longest mode or strategy name fills at most this share of the
+/// squircle's width. All names are drawn the same size.
 const LABEL_SHARE: f32 = 0.84;
 /// Colour of the name: the same near-black as the icons.
 const LABEL: [u8; 3] = [20, 20, 20];
@@ -36,7 +36,7 @@ pub struct Icon {
     rgba: Vec<u8>,
 }
 
-/// One icon per mode, decoded once at start-up.
+/// One icon per mode and per strategy, decoded once at start-up.
 pub struct Icons {
     all: Icon,
     spring: Icon,
@@ -44,6 +44,9 @@ pub struct Icons {
     autumn: Icon,
     winter: Icon,
     favorites: Icon,
+    random: Icon,
+    chronological: Icon,
+    jump: Icon,
 }
 
 impl Icons {
@@ -55,10 +58,21 @@ impl Icons {
             autumn: decode(include_bytes!("../icons/autumn.png"))?,
             winter: decode(include_bytes!("../icons/winter.png"))?,
             favorites: decode(include_bytes!("../icons/favorites.png"))?,
+            random: decode(include_bytes!("../icons/random.png"))?,
+            chronological: decode(include_bytes!("../icons/chronological.png"))?,
+            jump: decode(include_bytes!("../icons/jump.png"))?,
         })
     }
 
-    pub fn get(&self, mode: Mode) -> &Icon {
+    pub fn strategy(&self, strategy: Strategy) -> &Icon {
+        match strategy {
+            Strategy::Random => &self.random,
+            Strategy::Chronological => &self.chronological,
+            Strategy::Jump => &self.jump,
+        }
+    }
+
+    pub fn mode(&self, mode: Mode) -> &Icon {
         match mode {
             Mode::All => &self.all,
             Mode::Spring => &self.spring,
@@ -125,7 +139,8 @@ pub fn draw(frame: &mut [u8], w: usize, h: usize, icon: &Icon, label: &str) {
 
     // The name's size: whole-number scaling of the 8x8 font, chosen so the
     // longest mode name fits.
-    let longest = MODES.iter().map(|m| m.name().chars().count()).max().unwrap_or(1);
+    let names = MODES.iter().map(|m| m.name()).chain(STRATEGIES.iter().map(|s| s.name()));
+    let longest = names.map(|n| n.chars().count()).max().unwrap_or(1);
     let ts = ((side as f32 * LABEL_SHARE / (longest * 8) as f32) as usize).max(1);
     let (text_h, gap) = (8 * ts, 3 * ts);
     let pad = (side as f32 * PAD_SHARE) as usize;
@@ -167,6 +182,7 @@ pub fn draw(frame: &mut [u8], w: usize, h: usize, icon: &Icon, label: &str) {
 }
 
 const MODES: [Mode; 6] = [Mode::All, Mode::Spring, Mode::Summer, Mode::Autumn, Mode::Winter, Mode::Favorites];
+const STRATEGIES: [Strategy; 3] = [Strategy::Random, Strategy::Chronological, Strategy::Jump];
 
 fn blend(dst: &mut [u8], src: [u8; 3], a: f32) {
     for c in 0..3 {
@@ -181,8 +197,8 @@ mod tests {
     #[test]
     fn every_icon_decodes() {
         let icons = Icons::load().unwrap();
-        for mode in MODES {
-            let icon = icons.get(mode);
+        let all = MODES.map(|m| icons.mode(m)).into_iter().chain(STRATEGIES.map(|s| icons.strategy(s)));
+        for icon in all {
             assert_eq!(icon.rgba.len(), icon.w * icon.h * 4);
         }
     }
@@ -192,7 +208,7 @@ mod tests {
         let icons = Icons::load().unwrap();
         for (w, h) in [(1920, 1080), (800, 480), (10, 10)] {
             let mut frame = vec![0u8; w * h * 3];
-            draw(&mut frame, w, h, icons.get(Mode::All), Mode::All.name());
+            draw(&mut frame, w, h, icons.mode(Mode::All), Mode::All.name());
             // Left of the icon, still on the squircle: no longer black.
             let side = ((h as f32 * SIZE) as usize).max(8);
             let c = ((h / 2) * w + (w - side) / 2 + side / 10) * 3;

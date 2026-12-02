@@ -71,6 +71,58 @@ impl Mode {
     }
 }
 
+/// A small random number generator (xorshift64), seeded from the system.
+/// Plenty for shuffling photos; not for anything secret.
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new() -> Rng {
+        let mut seed = [1u8; 8];
+        if let Ok(mut f) = fs::File::open("/dev/urandom") {
+            let _ = std::io::Read::read_exact(&mut f, &mut seed);
+        }
+        Rng(u64::from_le_bytes(seed) | 1)
+    }
+
+    /// A number from 0 to n - 1 (n must be above 0).
+    pub fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+}
+
+/// The order photos play in, cycled by the strategy button.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Strategy {
+    /// The shuffled order the photos were read in (new every boot).
+    Random,
+    /// By date taken, oldest first. Undated photos come last.
+    Chronological,
+    /// In date order, but moving on a random 1 to JUMP_MAX photos each
+    /// time, so it skips around photos taken near each other.
+    Jump,
+}
+
+impl Strategy {
+    pub fn next(self) -> Strategy {
+        match self {
+            Strategy::Random => Strategy::Chronological,
+            Strategy::Chronological => Strategy::Jump,
+            Strategy::Jump => Strategy::Random,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Strategy::Random => "Random",
+            Strategy::Chronological => "By Date",
+            Strategy::Jump => "Jump",
+        }
+    }
+}
+
 // A map of the file system into the appropriate categories
 struct FSMapInner {
     /// USB root that holds the IMAGES folder and FAVORITES_FILE.
@@ -78,6 +130,8 @@ struct FSMapInner {
     photos: Vec<PathBuf>,
     /// Group of each photo, matching `photos`.
     groups: Vec<Option<String>>,
+    /// Date taken of each photo, matching `photos`.
+    dates: Vec<Option<(u16, u8, u8)>>,
     /// Everything in FAVORITES_FILE, as paths relative to IMAGES. Kept even
     /// for photos not (yet) found, so saving never drops a favorite.
     favorite_names: BTreeSet<String>,
@@ -96,6 +150,7 @@ impl FSMapInner {
     fn push_photo(&mut self, photo: &Photo) -> usize {
         self.photos.push(photo.path.clone());
         self.groups.push(photo.group.clone());
+        self.dates.push(photo.date);
         let new_index = self.photos.len() - 1;
 
         // Update Season Buffers
@@ -132,6 +187,32 @@ impl FSMapInner {
         parts.join("/")
     }
 
+    /// Where photo `i` sorts by date: dated photos oldest first, then the
+    /// undated ones, ties broken by the (shuffled) read order.
+    fn date_key(&self, i: usize) -> (bool, Option<(u16, u8, u8)>, usize) {
+        let date = self.dates.get(i).copied().flatten();
+        (date.is_none(), date, i)
+    }
+
+    /// The photo in `mode` taken next after photo `cur`, wrapping around to
+    /// the oldest. A look through the whole list, which is plenty fast for
+    /// one step every slide, and stays right while photos are still added.
+    fn next_by_date(&self, cur: usize, mode: Mode) -> Option<usize> {
+        let all: Vec<usize>;
+        let list = match self.list(mode) {
+            Some(list) => list,
+            None => {
+                all = (0..self.photos.len()).collect();
+                &all
+            }
+        };
+        let here = self.date_key(cur);
+        let later = list.iter().copied().filter(|&i| self.date_key(i) > here);
+        later
+            .min_by_key(|&i| self.date_key(i))
+            .or_else(|| list.iter().copied().min_by_key(|&i| self.date_key(i)))
+    }
+
     fn next_index(&self, cur: usize, mode: Mode) -> Option<usize> {
         match self.list(mode) {
             None if self.photos.is_empty() => None,
@@ -164,6 +245,7 @@ impl FSMap {
                 root: root.to_path_buf(),
                 photos: Vec::new(),
                 groups: Vec::new(),
+                dates: Vec::new(),
                 favorite_names: load_favorites(root),
                 spring: Vec::new(),
                 summer: Vec::new(),
@@ -188,6 +270,7 @@ impl FSMap {
         let fs = &mut *guard;
         fs.photos.reserve(len);
         fs.groups.reserve(len);
+        fs.dates.reserve(len);
         for list in [
             &mut fs.spring,
             &mut fs.summer,
@@ -277,8 +360,13 @@ impl FSMap {
     /// Index of the photo after `cur` in `mode`, wrapping around, or None if
     /// the mode has no photos. `cur` doesn't have to be in the mode itself
     /// (e.g. right after the mode changes).
-    pub fn get_next_index(&self, cur: usize, mode: Mode) -> Option<usize> {
-        self.lock().next_index(cur, mode)
+    /// With `by_date`, the next by date taken instead of in shuffled order.
+    pub fn get_next_index(&self, cur: usize, mode: Mode, by_date: bool) -> Option<usize> {
+        let fs = self.lock();
+        match by_date {
+            true => fs.next_by_date(cur, mode),
+            false => fs.next_index(cur, mode),
+        }
     }
 
     /// Path of the photo after `cur` in `mode`, wrapping around. Returns an
@@ -364,6 +452,7 @@ fn save_favorites(root: &Path, names: &BTreeSet<String>) -> std::io::Result<()> 
 pub enum Button {
     Favorite,
     Mode,
+    Strategy,
 }
 
 /// The latest button press, shared by the button threads and the presenter.
@@ -452,8 +541,37 @@ mod tests {
         assert_eq!(map.get_next(3, Mode::Favorites), PathBuf::from("b.jpg"));
         assert_eq!(map.get_next(0, Mode::Winter), PathBuf::from("e.jpg"));
         assert_eq!(map.get_next(0, Mode::Autumn), PathBuf::new());
-        assert_eq!(map.get_next_index(0, Mode::Autumn), None);
+        assert_eq!(map.get_next_index(0, Mode::Autumn, false), None);
         assert_eq!(map.count(Mode::Spring), 2);
+    }
+
+    #[test]
+    fn by_date_follows_date_taken() {
+        let map = map_of(
+            Path::new("/nowhere"),
+            &[
+                photo("a.jpg", Some(4), false), // 0
+                photo("b.jpg", Some(7), true),  // 1
+                photo("c.jpg", Some(5), false), // 2
+                photo("d.jpg", None, true),     // 3 undated: last
+                photo("e.jpg", Some(2), false), // 4 oldest
+                photo("f.jpg", Some(4), false), // 5 same date as a
+            ],
+        );
+        let walk = |start: usize, mode: Mode| {
+            let mut out = vec![];
+            let mut i = start;
+            for _ in 0..6 {
+                i = map.get_next_index(i, mode, true).unwrap();
+                out.push(i);
+            }
+            out
+        };
+        assert_eq!(walk(4, Mode::All), [0, 5, 2, 1, 3, 4]);
+        assert_eq!(walk(0, Mode::Spring), [5, 2, 0, 5, 2, 0]);
+        // `cur` outside the mode: the next in the mode taken after it.
+        assert_eq!(map.get_next_index(4, Mode::Favorites, true), Some(1));
+        assert_eq!(map.get_next_index(0, Mode::Autumn, true), None);
     }
 
     #[test]
@@ -482,7 +600,7 @@ mod tests {
 
         assert!(!map.toggle_favorite(0));
         assert_eq!(listed(), ["Gone.jpg"]);
-        assert_eq!(map.get_next_index(0, Mode::Favorites), None);
+        assert_eq!(map.get_next_index(0, Mode::Favorites, false), None);
 
         // Bad index: nothing happens.
         assert!(!map.toggle_favorite(7));

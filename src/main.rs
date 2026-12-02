@@ -31,6 +31,7 @@ pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
 // as these keys, so a USB keyboard works too (handy for testing).
 const KEY_F: u16 = 33; // toggle favorite
 const KEY_M: u16 = 50; // next display mode
+const KEY_S: u16 = 31; // next selection strategy
 
 fn main() -> Res<()> {
     println!("Initing slideshow...");
@@ -89,6 +90,7 @@ fn watch_buttons(buttons: &Arc<Buttons>) {
                 match code {
                     KEY_F => buttons.press(Button::Favorite),
                     KEY_M => buttons.press(Button::Mode),
+                    KEY_S => buttons.press(Button::Strategy),
                     _ => {}
                 }
             }

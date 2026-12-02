@@ -1,6 +1,6 @@
 //! Shows one photo at a time and reacts to the two buttons.
 
-use crate::common::{Button, Buttons, FSMap, Mode, Photo, MONTHS};
+use crate::common::{Button, Buttons, FSMap, Mode, Photo, Rng, Strategy, MONTHS};
 use crate::fb::Fb;
 use crate::icon::{self, Icons};
 use crate::indexer::read_exif;
@@ -17,6 +17,16 @@ const SLIDE: Duration = Duration::from_secs(30);
 const DEBOUNCE: Duration = Duration::from_millis(250);
 /// How long the mode icon stays up after the new mode's first photo appears.
 const ICON_TIME: Duration = Duration::from_millis(1500);
+/// In the Jump strategy, each slide moves on a random 1 to JUMP_MAX photos
+/// in date order.
+const JUMP_MAX: usize = 5;
+
+/// Which icon is up over the photo, if any.
+#[derive(Clone, Copy)]
+enum Overlay {
+    Mode,
+    Strategy,
+}
 
 struct Presenter {
     fb: Fb,
@@ -27,13 +37,16 @@ struct Presenter {
     /// The photo on screen, or None when the current mode has nothing to show.
     current: Option<Photo>,
     mode: Mode,
+    strategy: Strategy,
+    /// Picks how far each Jump goes.
+    rng: Rng,
     /// The current photo, scaled to the screen, without any text on it.
     canvas: Vec<u8>,
     /// Shown in the top-left corner until the next slide, e.g. "No photos".
     message: Option<String>,
     icons: Icons,
-    /// Whether the current mode's icon is drawn over the photo.
-    show_icon: bool,
+    /// The current mode's or strategy's icon, drawn over the photo.
+    overlay: Option<Overlay>,
 }
 
 pub fn run(fb: Fb, map: Arc<FSMap>, buttons: Arc<Buttons>) -> Res<()> {
@@ -44,10 +57,12 @@ pub fn run(fb: Fb, map: Arc<FSMap>, buttons: Arc<Buttons>) -> Res<()> {
         pos: 0,
         current: None,
         mode: Mode::All,
+        strategy: Strategy::Random,
+        rng: Rng::new(),
         canvas,
         message: Some("Loading photos...".into()),
         icons: Icons::load()?,
-        show_icon: false,
+        overlay: None,
     };
     p.draw()?;
 
@@ -69,7 +84,7 @@ pub fn run(fb: Fb, map: Arc<FSMap>, buttons: Arc<Buttons>) -> Res<()> {
                 let now = Instant::now();
                 if icon_until.is_some_and(|t| now >= t) {
                     icon_until = None;
-                    p.show_icon = false;
+                    p.overlay = None;
                     if now < next_slide {
                         p.draw()?;
                     }
@@ -87,13 +102,24 @@ pub fn run(fb: Fb, map: Arc<FSMap>, buttons: Arc<Buttons>) -> Res<()> {
             Some(Button::Mode) => {
                 last_press = Instant::now();
                 p.mode = p.mode.next();
+                println!("[Presenter] Mode changed to {}", p.mode.name());
                 // Pop the new icon up over the photo on screen straight
                 // away (replacing any icon already up), then load the new
                 // mode's first photo under it.
-                p.show_icon = true;
+                p.overlay = Some(Overlay::Mode);
                 p.draw()?;
                 p.advance()?;
                 next_slide = Instant::now() + SLIDE;
+                icon_until = Some(Instant::now() + ICON_TIME);
+            }
+            Some(Button::Strategy) => {
+                last_press = Instant::now();
+                p.strategy = p.strategy.next();
+                println!("[Presenter] Strategy changed to {}", p.strategy.name());
+                // The photo on screen stays; the new order starts with the
+                // next slide.
+                p.overlay = Some(Overlay::Strategy);
+                p.draw()?;
                 icon_until = Some(Instant::now() + ICON_TIME);
             }
         }
@@ -104,7 +130,15 @@ impl Presenter {
     /// Move to the next photo that belongs to the current mode, skipping
     /// (and logging) any that can't be read.
     fn advance(&mut self) -> Res<()> {
-        let mut next = self.map.get_next_index(self.pos, self.mode);
+        let (by_date, steps) = match self.strategy {
+            Strategy::Random => (false, 1),
+            Strategy::Chronological => (true, 1),
+            Strategy::Jump => (true, 1 + self.rng.below(JUMP_MAX)),
+        };
+        let mut next = Some(self.pos);
+        for _ in 0..steps {
+            next = next.and_then(|i| self.map.get_next_index(i, self.mode, by_date));
+        }
         for _ in 0..self.map.count(self.mode) {
             let Some(i) = next else { break };
             self.pos = i;
@@ -118,7 +152,7 @@ impl Presenter {
                 }
                 Err(e) => eprintln!("[Presenter] Skipping {:?}: {e}", photo.path),
             }
-            next = self.map.get_next_index(i, self.mode);
+            next = self.map.get_next_index(i, self.mode, by_date);
         }
 
         // Nothing in this mode could be shown. Keep running: the next slide
@@ -150,10 +184,18 @@ impl Presenter {
 
     /// Move the current photo between Images/ and Favorites/ on the stick.
     fn toggle_favorite(&mut self) -> Res<()> {
-        if self.current.is_none() {
+        let Some(was_favorite) = self.current.as_ref().map(|p| p.favorite) else {
+            println!("[Presenter] Favorite pressed with no photo on screen; ignoring it");
             return Ok(());
-        }
+        };
         let favorite = self.map.toggle_favorite(self.pos);
+        let path = self.map.get_photo(self.pos).unwrap_or_default();
+        match (was_favorite, favorite) {
+            (false, true) => println!("[Presenter] Favorited {:?}", path),
+            (true, false) => println!("[Presenter] Unfavorited {:?}", path),
+            // FSMap has already logged why saving failed.
+            _ => println!("[Presenter] Favorite unchanged for {:?}", path),
+        }
         if let (Some(photo), Some(path)) = (&mut self.current, self.map.get_photo(self.pos)) {
             photo.favorite = favorite;
             photo.path = path;
@@ -206,8 +248,15 @@ impl Presenter {
         if let Some(message) = &self.message {
             text(&mut frame, w, h, message, margin, margin, scale);
         }
-        if self.show_icon {
-            icon::draw(&mut frame, w, h, self.icons.get(self.mode), self.mode.name());
+        match self.overlay {
+            Some(Overlay::Mode) => {
+                icon::draw(&mut frame, w, h, self.icons.mode(self.mode), self.mode.name())
+            }
+            Some(Overlay::Strategy) => {
+                let s = self.strategy;
+                icon::draw(&mut frame, w, h, self.icons.strategy(s), s.name())
+            }
+            None => {}
         }
         self.fb.show(&frame)
     }
