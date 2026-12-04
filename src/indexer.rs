@@ -1,16 +1,19 @@
 //! Scans the USB stick once, adding each photo to the shared FSMap.
 //! Only the headers of each file are read, so this is quick.
+//!
+//! Photos the archiver has already copied to the cache on the SSD are read
+//! from there instead, which is much quicker than the stick.
 
 use exif::{In, Tag, Value};
 use jpeg_decoder::{Decoder, PixelFormat};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::Path;
 
 use crate::common::{FSMap, Photo, Rng};
+use crate::library::{self, IMAGES};
 
-/// Folder on the stick holding the photos. Each folder inside it is a group.
-pub const IMAGES: &str = "photos";
 /// List of favorite photos on the stick, one per line, relative to IMAGES.
 pub const FAVORITES_FILE: &str = "favorites.txt";
 /// Where older versions kept favorites (by moving them here). Photos found
@@ -20,34 +23,43 @@ const OLD_FAVORITES: &str = "favorites";
 /// Add every readable JPEG in IMAGES, and in each group folder inside it, to
 /// `map`, in a fresh random order. Photos go in one at a time, so the
 /// presenter can start showing them before the scan is finished.
-pub fn scan(root: &Path, map: &FSMap) {
+///
+/// Each photo is read from its copy in `cache` if that is up to date. If the
+/// stick is missing (or partly unreadable), the cached copies of the photos
+/// that couldn't be listed are shown instead.
+pub fn scan(root: &Path, cache: &Path, map: &FSMap) {
     adopt_old_favorites(root, map);
 
     // Listing the folders is quick; reading each file is the slow part. So
     // list and shuffle first, then read and add the files in that order.
     let images = root.join(IMAGES);
     println!("[Scanner] Scanning dir {:?}", images);
+    let usb = library::list(&images, "Scanner");
+    if !usb.found {
+        println!("[Scanner] Can't read {:?}; showing only the cache", images);
+    }
+    let mut cached: HashMap<String, library::Entry> = library::list(cache, "Scanner")
+        .entries
+        .into_iter()
+        .map(|e| (e.rel.clone(), e))
+        .collect();
+
     let mut files = Vec::new();
-    for entry in visible(&images) {
-        let path = entry.path();
-        if !path.is_dir() {
-            if is_jpeg(&path) {
-                files.push((path, None));
+    let mut from_cache = 0;
+    for entry in usb.entries {
+        match cached.remove(&entry.rel) {
+            Some(copy) if library::is_fresh(&copy.path, &entry.path) => {
+                files.push((copy.path, copy.group));
+                from_cache += 1;
             }
-            continue;
-        }
-        // A group: photos directly inside it count, deeper folders don't.
-        let group = entry.file_name().to_string_lossy().into_owned();
-        println!("[Scanner] Scanning group {:?}", group);
-        for inner in visible(&path) {
-            let path = inner.path();
-            if path.is_dir() {
-                println!("[Scanner] Skipping {:?}: groups can't hold folders", path);
-            } else if is_jpeg(&path) {
-                files.push((path, Some(group.clone())));
-            }
+            _ => files.push((entry.path, entry.group)),
         }
     }
+    if !usb.complete {
+        from_cache += cached.len();
+        files.extend(cached.into_values().map(|e| (e.path, e.group)));
+    }
+    println!("[Scanner] {} photos, {} of them from the cache", files.len(), from_cache);
     shuffle(&mut files);
     map.reserve(files.len());
 
@@ -83,15 +95,6 @@ fn visible(dir: &Path) -> impl Iterator<Item = fs::DirEntry> {
         .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
 }
 
-fn is_jpeg(path: &Path) -> bool {
-    let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
-    let ok = name.ends_with(".jpg") || name.ends_with(".jpeg");
-    if !ok {
-        println!("[Scanner] Skipping file {:?}", path);
-    }
-    ok
-}
-
 /// Move photos from the old favorites/ folder into IMAGES and list them as
 /// favorites, so a stick set up by an older version keeps its favorites.
 fn adopt_old_favorites(root: &Path, map: &FSMap) {
@@ -99,7 +102,7 @@ fn adopt_old_favorites(root: &Path, map: &FSMap) {
     let mut moved = Vec::new();
     for entry in visible(&old) {
         let (from, to) = (entry.path(), images.join(entry.file_name()));
-        if !is_jpeg(&from) {
+        if !library::is_jpeg(&from, "Scanner") {
             continue;
         }
         if to.exists() {

@@ -12,6 +12,7 @@ kamadak-exif = "0.6"
 font8x8 = "0.3"
 # Decodes the mode icons (icons/*.png), which are built into the binary.
 png = "0.17"
+jpeg-encoder = { version = "0.7.1", default-features = false, features = ["std"] }
 
 [profile.release]
 opt-level = 3

@@ -8,6 +8,7 @@ use std::{
 };
 
 use crate::indexer;
+use crate::library;
 
 pub struct Photo {
     pub path: PathBuf,
@@ -127,6 +128,10 @@ impl Strategy {
 struct FSMapInner {
     /// USB root that holds the IMAGES folder and FAVORITES_FILE.
     root: PathBuf,
+    /// The archiver's cache, laid out like IMAGES on the stick.
+    cache: PathBuf,
+    /// Where each photo is read from: its cached copy when that is up to
+    /// date, otherwise the original on the stick.
     photos: Vec<PathBuf>,
     /// Group of each photo, matching `photos`.
     groups: Vec<Option<String>>,
@@ -181,8 +186,12 @@ impl FSMapInner {
     }
 
     /// How `path` is written in FAVORITES_FILE: relative to IMAGES, with `/`.
+    /// A cached copy has the same key as the photo on the stick.
     fn key(&self, path: &Path) -> String {
-        let rel = path.strip_prefix(self.root.join(indexer::IMAGES)).unwrap_or(path);
+        let rel = path
+            .strip_prefix(self.root.join(library::IMAGES))
+            .or_else(|_| path.strip_prefix(&self.cache))
+            .unwrap_or(path);
         let parts: Vec<_> = rel.iter().map(|p| p.to_string_lossy()).collect();
         parts.join("/")
     }
@@ -239,10 +248,11 @@ pub struct FSMap {
 }
 
 impl FSMap {
-    pub fn new(root: &Path) -> Self {
+    pub fn new(root: &Path, cache: &Path) -> Self {
         Self {
             inner: Mutex::new(FSMapInner {
                 root: root.to_path_buf(),
+                cache: cache.to_path_buf(),
                 photos: Vec::new(),
                 groups: Vec::new(),
                 dates: Vec::new(),
@@ -297,6 +307,28 @@ impl FSMap {
 
     pub fn is_indexed(&self) -> bool {
         self.lock().indexed
+    }
+
+    /// Block until the indexer has gone through the whole stick.
+    pub fn wait_until_indexed(&self) {
+        let fs = self.lock();
+        let _fs = self
+            .changed
+            .wait_while(fs, |fs| !fs.indexed)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+
+    /// Where every photo is read from, in index order.
+    pub fn paths(&self) -> Vec<PathBuf> {
+        self.lock().photos.clone()
+    }
+
+    /// Read photo `img` from `path` from now on (the archiver has just
+    /// cached it). Its index, group, date and favorite stay the same.
+    pub fn set_path(&self, img: usize, path: PathBuf) {
+        if let Some(p) = self.lock().photos.get_mut(img) {
+            *p = path;
+        }
     }
 
     /// Block until there is at least one photo or indexing has finished.
@@ -507,7 +539,7 @@ mod tests {
     }
 
     fn map_of(root: &Path, photos: &[Photo]) -> FSMap {
-        let map = FSMap::new(root);
+        let map = FSMap::new(root, Path::new("/nowhere-cache"));
         for p in photos {
             map.add_photo(p);
         }
@@ -578,10 +610,10 @@ mod tests {
     fn toggle_saves_favorites_file() {
         let root = std::env::temp_dir().join(format!("fsmap-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join(indexer::IMAGES).join("Trip")).unwrap();
+        fs::create_dir_all(root.join(library::IMAGES).join("Trip")).unwrap();
         // A favorite whose photo isn't on the stick must survive a save.
         fs::write(root.join(indexer::FAVORITES_FILE), "# comment\nGone.jpg\n").unwrap();
-        let file = root.join(indexer::IMAGES).join("Trip").join("x.jpg");
+        let file = root.join(library::IMAGES).join("Trip").join("x.jpg");
         fs::write(&file, b"not really a jpeg").unwrap();
 
         let mut p = photo("x.jpg", Some(6), false);
@@ -596,7 +628,7 @@ mod tests {
         assert!(file.exists(), "photo must not move");
         assert_eq!(listed(), ["Gone.jpg", "Trip/x.jpg"]);
         assert_eq!(map.get_next(0, Mode::Favorites), file);
-        assert!(FSMap::new(&root).is_listed_favorite(&file));
+        assert!(FSMap::new(&root, Path::new("/nowhere-cache")).is_listed_favorite(&file));
 
         assert!(!map.toggle_favorite(0));
         assert_eq!(listed(), ["Gone.jpg"]);
@@ -608,8 +640,27 @@ mod tests {
     }
 
     #[test]
+    fn cached_copy_shares_favorite_and_can_replace_path() {
+        let (root, cache) = (Path::new("/stick"), Path::new("/photos-cache"));
+        let map = FSMap::new(root, cache);
+        map.inner.lock().unwrap().favorite_names.insert("Trip/x.jpg".into());
+        let on_stick = root.join("photos/Trip/x.jpg");
+        let cached = cache.join("Trip/x.jpg");
+        assert!(map.is_listed_favorite(&on_stick));
+        assert!(map.is_listed_favorite(&cached));
+        assert!(!map.is_listed_favorite(&cache.join("y.jpg")));
+
+        let mut p = photo("x.jpg", Some(6), true);
+        p.path = on_stick;
+        map.add_photo(&p);
+        map.set_path(0, cached.clone());
+        assert_eq!(map.paths(), [cached]);
+        assert!(map.is_favorite(0));
+    }
+
+    #[test]
     fn presenter_wakes_on_first_photo_while_indexing() {
-        let map = Arc::new(FSMap::new(Path::new("/nowhere")));
+        let map = Arc::new(FSMap::new(Path::new("/nowhere"), Path::new("/nowhere-cache")));
         let indexer = Arc::clone(&map);
         let t = thread::spawn(move || {
             thread::sleep(Duration::from_millis(50));

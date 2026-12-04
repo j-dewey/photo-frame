@@ -4,6 +4,7 @@ use crate::common::{Button, Buttons, FSMap, Mode, Photo, Rng, Strategy, MONTHS};
 use crate::fb::Fb;
 use crate::icon::{self, Icons};
 use crate::indexer::read_exif;
+use crate::library::MAX_CROP;
 use crate::Res;
 use jpeg_decoder::{Decoder, PixelFormat};
 use std::fs::File;
@@ -262,10 +263,6 @@ impl Presenter {
     }
 }
 
-/// Photos whose shape is close to the screen's are zoomed to fill it,
-/// losing at most this share of the picture off two opposite edges. Others
-/// are shown whole, over a blurred copy of themselves instead of black bars.
-const MAX_CROP: f32 = 0.15;
 /// The blurred background is built this many times smaller than the screen,
 /// which makes blurring it nearly free.
 const BG_SHRINK: usize = 16;

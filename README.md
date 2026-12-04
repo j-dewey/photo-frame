@@ -37,6 +37,8 @@ on a real Pi, so expect to spend a little time on first boot.
 | `src/main.rs`      | Starts everything; records button presses                      |
 | `src/common.rs`    | `FSMap` (photos by season and favorite) and `Buttons`, shared between threads |
 | `src/indexer.rs`   | Runs once at start: adds each photo to the `FSMap` as it reads it |
+| `src/archiver.rs`  | Runs once the indexer is done: keeps shrunk copies of the photos on the SSD |
+| `src/library.rs`   | Lists the photos on the stick or in the cache                  |
 | `src/presenter.rs` | Runs forever: decodes, scales, captions and shows each photo   |
 | `src/fb.rs`        | Writes pixels to `/dev/fb0`                                    |
 | `src/icon.rs`      | The mode icons and the squircle behind them                    |
@@ -52,6 +54,16 @@ Things to know:
   `MAX_CROP`, `BG_DIM` and `BG_SHRINK` in `src/presenter.rs`.
 - The slideshow starts as soon as the first photo has been read, while the
   rest of the stick is still being scanned.
+- **The cache.** Reading from the stick is slow, so a background thread
+  (the archiver) keeps a copy of every photo in `/photos-cache` on the SSD,
+  shrunk to the 800x480 screen and laid out like `photos/` (same group
+  folders, same file names). Each copy keeps the photo's date and rotation.
+  It starts once the stick has been scanned, runs at the lowest priority,
+  copies new or changed photos, and deletes copies of photos that are no
+  longer on the stick. The slideshow switches to each copy as it is made,
+  and from the next boot on reads everything it can from the cache. If the
+  stick is missing at start-up, the cached photos are shown, and the
+  archiver checks for the stick every 30 seconds.
 - The stick is read once at start-up. Photos that can't be read are logged
   and skipped; the slideshow carries on with the rest.
 - Seasons go by month (Mar-May, Jun-Aug, Sep-Nov, Dec-Feb). Photos with no
@@ -74,6 +86,8 @@ folder explains each one:
 | `fb_file`     | (none)         | Write each frame to this file while `/dev/fb0` is missing |
 | `fb_size`     | `1920x1080`    | Size of the frames written to `fb_file`                   |
 | `brightness`  | `100`          | Dims the picture, 1-100 percent (software only)           |
+| `cache_root`  | `/photos-cache`| Where the shrunk copies of the photos are kept            |
+| `cache_size`  | `800x480`      | The screen size the copies are shrunk for                 |
 
 If `/dev/fb0` appears later (a screen is plugged in), the program switches to
 it at the next slide and stops writing the file. A missing `photos.conf`
@@ -279,6 +293,12 @@ Do this last, once everything works. Run `sudo raspi-config`, then
 partition read-only when asked. The SD card is then never written to, so
 pulling the power cannot corrupt it. (Turn it off again the same way if you
 need to change something.)
+
+**The cache:** with the overlay on, `/photos-cache` is written to RAM and
+thrown away at every power-off, so every boot copies everything again (and
+uses up memory). Put `cache_root` on a disk the overlay doesn't cover (for
+example the SSD mounted at its own mount point in `/etc/fstab`), or leave
+the overlay off.
 
 The USB stick stays writable for favorites. Each change is flushed to the stick
 right away.

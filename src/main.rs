@@ -1,20 +1,25 @@
 //! Digital photo frame.
 //!
-//! Three kinds of thread, all of which sleep unless there is work to do:
+//! Four kinds of thread, all of which sleep unless there is work to do:
 //!   - indexer:   scans the USB stick once at start-up, then exits
+//!   - archiver:  once the indexer is done, copies the stick's photos to the
+//!                cache on the SSD, shrunk to the screen, then exits
 //!   - input:     one per input device, blocked until a button is pressed
 //!   - presenter: the main thread, wakes once per slide or on a button press
 //!
 //! They share two things, each a Mutex + Condvar:
 //!   - FSMap:   the indexer adds photos as it finds them; the presenter shows
-//!              them, starting as soon as the first one is in
+//!              them, starting as soon as the first one is in; the archiver
+//!              points photos at their cached copies as it makes them
 //!   - Buttons: the input threads record a press; the presenter acts on it
 
+mod archiver;
 mod common;
 mod config;
 mod fb;
 mod icon;
 mod indexer;
+mod library;
 mod presenter;
 
 use std::fs::File;
@@ -45,17 +50,24 @@ fn main() -> Res<()> {
     println!("Loading PathBuf at {}", root.display());
     println!("Loading Frame Buffer");
     let fb = fb::Fb::open(&config);
-    let map = Arc::new(FSMap::new(&root));
+    let cache = config.cache_root.clone();
+    let map = Arc::new(FSMap::new(&root, &cache));
     let buttons = Arc::new(Buttons::default());
 
     println!("Starting threads");
     watch_buttons(&buttons);
 
     let index_map = Arc::clone(&map);
+    let (index_root, index_cache) = (root.clone(), cache.clone());
     thread::spawn(move || {
-        indexer::scan(&root, &index_map);
+        indexer::scan(&index_root, &index_cache, &index_map);
         index_map.finish_indexing();
     });
+
+    // Waits for the indexer, so it never slows down the start.
+    let archive_map = Arc::clone(&map);
+    let cache_size = config.cache_size;
+    thread::spawn(move || archiver::run(root, cache, cache_size, archive_map));
 
     presenter::run(fb, map, buttons)
 }
